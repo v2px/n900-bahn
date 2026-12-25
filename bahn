@@ -1,0 +1,365 @@
+#!/bin/bash
+# Departures and trips by train, tram and bus in all of Germany, with delays.
+# bahn              your last stops and trips, by number
+# bahn alex         departures there
+# bahn alex to potsdam hbf          trips, also: at 18:30   or   by 18:30 (arrive)
+# bahn near         stops around you, by GPS. Also: bahn here to alex
+# A question mark behind a name searches again: bahn alex?
+umask 077
+# Transitous, run by volunteers for open source programs: transitous.org/api
+# This file is also public, MIT licence: github.com/v2px/n900-bahn
+api=${N900_BAHN_API:-https://api.transitous.org/api}
+agent=${N900_BAHN_AGENT:-n900-bahn/1.0 (+https://github.com/v2px/n900-bahn)}
+state=${GPS_FILE:-/run/n900/gps} control=${N900_CONTROL:-/run/n900/control}
+# recent: KIND NAME ID PLACE [NAME ID PLACE], the newest first. names: TYPED NAME ID PLACE
+dir=~/.config/n900 recent=~/.config/n900/bahn names=~/.config/n900/bahn-names
+mkdir -p $dir; touch $recent $names
+tmp=$(mktemp -d /tmp/bahn.XXXXXX) || exit 1
+gps=
+gps_off() { [ -z "$gps" ] || { echo gps-off > "$control"; gps=; }; }
+trap 'gps_off; rm -rf "$tmp"' EXIT
+trap 'exit 130' INT TERM HUP
+b=$'\e[1m' d=$'\e[2m' n=$'\e[0m' tab=$'\t'
+size() { rows=$(tput lines 2>/dev/null) cols=$(tput cols 2>/dev/null); rows=${rows:-24} cols=${cols:-80}; }
+size
+if [ -t 0 ] && [ -t 1 ]; then keys=1; else keys=; fi
+
+# ask PATH NAME=VALUE... : the answer goes to $tmp/answer, its code to $code.
+ask() {
+    local p=$1 a=(); shift
+    while [ $# -gt 0 ]; do a+=(--data-urlencode "$1"); shift; done
+    [ -z "$keys" ] || printf '%s' "$d ...$n"
+    code=$(curl -sG --compressed --connect-timeout 20 -m 60 -A "$agent" -o "$tmp/answer" -w '%{http_code}' "${a[@]}" "$api/$p")
+    [ -z "$keys" ] || printf '\r\e[K'
+    [ "$code" = 200 ]
+}
+problem() {
+    case "$code" in
+    000) echo " No connection. Are you online? Try: net" ;;
+    429) echo " Too many questions, wait a little." ;;
+    *) echo " The timetable service has a problem ($code). Try again later." ;;
+    esac
+}
+
+# Shared by all pictures. What comes from outside loses anything that could move
+# the cursor, and text is cut and filled by letters, not bytes.
+lib='
+def clean: (. // "") | tostring | gsub("[\\x00-\\x1f\\x7f-\\x9f]"; " ");
+def short: clean | sub(" [(]Berlin[)]$"; "");
+def fit($n): if length > $n then .[:$n - 1] + "." else . + " " * ($n - length) end;
+def right($n): " " * ([$n - length, 0] | max) + .;
+def when: sub("[.][0-9]+"; "") | fromdate;
+def clock: strflocaltime("%H:%M");
+def late($plan; $real): (($real - $plan) / 60 | round);
+def sign: if . > 0 then "+\(.)" elif . < 0 then "\(.)" else "" end;
+def paint($c): "\u001b[\($c)m" + . + "\u001b[0m";
+# Green is on time, red is late, no color means there is only the timetable.
+def delay($live; $l): if $live | not then . elif $l > 0 then paint("1;31") else paint("32") end;
+def line: (.displayName // "" | if . == "" then null else . end) // .routeShortName // "?" | clean | sub(" [(][0-9]+[)]$"; "");
+def color: .mode as $m |
+    if $m == "SUBURBAN" or $m == "METRO" then "1;37;42"
+    elif $m == "SUBWAY" then "1;37;44"
+    elif $m == "TRAM" then "1;37;41"
+    elif $m == "BUS" or $m == "COACH" then "1;37;45"
+    elif $m == "HIGHSPEED_RAIL" or $m == "LONG_DISTANCE" or $m == "NIGHT_RAIL" then "31;47"
+    else "30;46" end;
+def track: (.track // .scheduledTrack // "") | clean | sub(" [(].*[)]$"; "");
+# Some trains are in two timetables, once with their number: "RE1 (73752)".
+def numbered: (.displayName // "") | test("[(][0-9]+[)]$");
+def twins: . as $all | map(select((numbered | not) or (. as $x | any($all[];
+    (numbered | not) and line == ($x | line) and .place.scheduledDeparture == $x.place.scheduledDeparture and
+    (.headsign // "" | .[:5]) == ($x.headsign // "" | .[:5])) | not)));
+'
+show() { # JQ-PROGRAM [JQ-OPTION...]
+    local p=$1; shift
+    jq -r --argjson now "$(date +%s)" --argjson cols "$cols" "$@" "$lib $p" "$tmp/answer" 2>/dev/null
+}
+
+# Remembers a stop or a trip as the newest.
+remember() {
+    { echo "$1"; grep -vxF -- "$1" $recent; } | head -n 9 > $recent.new; mv $recent.new $recent
+}
+learn() { # TYPED PLACE
+    { printf '%s\t%s\n' "$1" "$2"; awk -F'\t' -v q="$1" '$1 "" != q' $names; } | head -n 50 > $names.new; mv $names.new $names
+}
+
+# The stops in $tmp/list, one NAME ID PLACE NOTE on each line. Sets $place to one.
+pick() {
+    local i k
+    i=$(wc -l < "$tmp/list")
+    awk -F'\t' -v b="$b" -v d="$d" -v n="$n" '{ printf " %s%d%s  %s  %s%s%s\n", b, NR, n, $1, d, $4, n }' "$tmp/list"
+    [ -n "$keys" ] || { echo " Which one? This needs a keyboard." >&2; return 1; }
+    read -rp " Number (Enter: 1, q: none): " k
+    k=${k:-1}; [[ $k =~ ^[1-9]$ ]] && [ "$k" -le $i ] || return 1
+    place=$(sed -n "${k}p" "$tmp/list" | cut -f1-3)
+}
+
+# Sets $place to NAME ID LAT,LON for what was typed. "stop" as second word: stops only.
+find_place() {
+    local q=$1 kind=$2 again= near known
+    q=$(tr -s ' \t' ' ' <<<"${q,,}"); q=${q# }; q=${q% }
+    case "$q" in *\?) again=1; q=${q%\?}; q=${q% } ;; esac
+    [ -n "$q" ] || { echo " Which stop?"; return 1; }
+    if [ "$q" = here ]; then
+        locate || return 1
+        place="Here$tab$tab$here"; return
+    fi
+    if [ -z "$again" ]; then
+        place=$(awk -F'\t' -v q="$q" -v stop="$kind" '$1 "" == q && ($3 != "" || stop == "") { print $2 "\t" $3 "\t" $4; exit }' $names)
+        [ -z "$place" ] || return 0
+    fi
+    # Names that only people know.
+    case "$q" in
+    alex) known=alexanderplatz ;; kotti) known="kottbusser tor" ;; görli) known="görlitzer bahnhof" ;;
+    zoo) known="zoologischer garten" ;; ku?damm|kudamm) known=kurfürstendamm ;;
+    schlesi) known="schlesisches tor" ;; hermi) known=hermannplatz ;; rosi) known="rosenthaler platz" ;;
+    *) known=$q ;;
+    esac
+    # Of the many places with one name, those around the last stop come first.
+    near=$(awk -F'\t' '{ print $NF; exit }' $recent); near=${near:-52.5200,13.4050}
+    ask v1/geocode text="$known" place="$near" placeBias=5 language=de ${kind:+type=STOP} || { problem; return 1; }
+    show '
+        def area: [.areas[]? | select(.default or .unique) | .name | clean] | unique | join(", ");
+        [.[] | select(.name != null)] | (map(select(.country == "DE")) + map(select(.country != "DE"))) | .[:8][] |
+        [(.name | clean), (if .type == "STOP" then .id | clean else "" end), "\(.lat),\(.lon)",
+         ([(if .type == "STOP" then empty else "\(.street // "" | clean) \(.houseNumber // "" | clean)" | select(. != " ") end), area]
+          | map(select(. != "")) | join(", "))] | join("\t")' > "$tmp/list" || { echo " The answer makes no sense."; return 1; }
+    case $(wc -l < "$tmp/list") in
+    0) echo " Nothing found for \"$q\"."; return 1 ;;
+    1) place=$(cut -f1-3 "$tmp/list") ;;
+    *) pick || return 1 ;;
+    esac
+    learn "$q" "$place"
+}
+
+# Where the phone is, by GPS, as LAT,LON in $here. The GPS goes off right after.
+locate() {
+    local at what lat lon start used k up
+    here=
+    fixed() {
+        read -r at what lat lon _ 2>/dev/null < "$state" || return 1
+        up=$(cut -d. -f1 /proc/uptime)
+        [[ $what = fix && $at =~ ^[0-9]+$ && $lat,$lon =~ ^-?[0-9.]+,-?[0-9.]+$ ]] && [ $((up - at)) -le 60 ] && here=$lat,$lon
+    }
+    fixed && return
+    [ -p "$control" ] || { echo " The GPS only works on the phone."; return 1; }
+    # aprs may be using it already. Then this only reads along.
+    if ! kill -0 "$(cat /run/n900/gps.on 2>/dev/null)" 2>/dev/null; then
+        gps=1; echo "gps-on $$" > "$control"
+    fi
+    echo " GPS on. The first time can take 10 minutes, under open sky. q stops it."
+    start=$SECONDS
+    while ! fixed; do
+        used=0
+        if [ "$what" = error ] && [ $((up - at)) -le $((SECONDS - start + 1)) ]; then
+            printf '\r\e[K'; echo " GPS: $(cut -d' ' -f3- "$state" | tr -d '\000-\037')"; gps_off; return 1
+        fi
+        [ "$what" != wait ] || used=${lat//[!0-9]/}
+        printf '\r\e[K  %d:%02d   %s satellites seen ' $(((SECONDS - start) / 60)) $(((SECONDS - start) % 60)) "${used:-0}"
+        if [ -n "$keys" ]; then
+            k=; read -rsn1 -t 2 k; [ "$k" != q ] || { echo; gps_off; return 1; }
+        else sleep 2; fi
+        [ $((SECONDS - start)) -lt 1200 ] || { echo; echo " No position after 20 minutes. GPS off."; gps_off; return 1; }
+    done
+    printf '\r\e[K'; gps_off
+}
+
+nearest() {
+    locate || return 1
+    ask v1/reverse-geocode place="$here" type=STOP numResults=8 || { problem; return 1; }
+    show '
+        ($here | split(",") | map(tonumber)) as [$a, $o] | (3.14159265 / 180) as $r |
+        [.[] | . + {m: ((((.lat - $a) * 111320) | . * .) + (((.lon - $o) * 111320 * ($a * $r | cos)) | . * .) | sqrt)}]
+        | sort_by(.m) | .[:8][] | [(.name | clean), (.id | clean), "\(.lat),\(.lon)", "\(.m / 10 | round * 10) m"] | join("\t")' \
+        --arg here "$here" > "$tmp/list"
+    [ -s "$tmp/list" ] || { echo " No stops around here."; return 1; }
+    pick || return 1
+    departures "$place"
+}
+
+departures() { # NAME ID PLACE
+    local name id at page=() next k count
+    IFS=$tab read -r name id at <<<"$1"
+    remember "S$tab$1"
+    while :; do
+        size; count=$((rows > 12 ? rows - 5 : 8)); [ $count -le 20 ] || count=20
+        ask v5/stoptimes stopId="$id" n="$count" "${page[@]}" "${when[@]}" ||
+            # Stops can get new ids with a new timetable.
+            { [[ $code = 4?? && $code != 429 ]] && ask v5/stoptimes center="$at" radius=150 n="$count" "${page[@]}" "${when[@]}"; } || { problem; return 1; }
+        show '
+            ([$cols - 1, 90] | min) as $w | ([.stopTimes[] | line | length] | max // 3 | [., 9] | min) as $l |
+            ([.stopTimes[] | .place | track | length] | max // 0 | [., 5] | min | if . > 0 then . + 1 else 0 end) as $t |
+            " " + ($name | short | fit($w - 7) | paint("1")) + ($now | clock), "",
+            ([.stopTimes[] | select(.place.departure and (.cancelled or .pickupDropoffType != "NOT_ALLOWED"))] | twins | .[:$n] |
+             if . == [] then " Nothing leaves here soon." else .[] end |
+             if type == "string" then . else
+                .realTime as $live | (.place.departure | when) as $real | ((.place.scheduledDeparture // .place.departure) | when) as $plan |
+                late($plan; $real) as $late | (($real - $now) / 60 | floor) as $in |
+                ((.headsign // "") | if . == "" then null else . end) as $head |
+                (if .cancelled or .tripCancelled then "" elif $in < 1 and $in > -2 then "now" elif $in > 99 or $in < 0 then "" else "\($in)\u0027" end | right(4) | paint("1")) + "  " +
+                ($plan | clock) + " " + ($late | sign | fit(4) | delay($live; $late)) + " " +
+                (color as $c | " " + (line | fit($l)) + " " | paint($c)) + "  " +
+                (if .cancelled or .tripCancelled then (($head // .tripTo.name) | short | fit($w - 31 - $l - $t)) + ("cancelled" | paint("1;31"))
+                 else (($head // .tripTo.name) | short | fit($w - 20 - $l - $t)) + (.place | track | right($t)) end)
+             end)' --arg name "$name" --argjson n "$count" > "$tmp/view" || { echo " The answer makes no sense."; return 1; }
+        [ -z "$keys" ] || clear
+        cat "$tmp/view"
+        [ -n "$keys" ] || return 0
+        next=$(jq -r '.nextPageCursor // ""' "$tmp/answer")
+        printf '\n%s' " ${d}Enter: now   +: later   r: trip from here   q: quit$n "
+        while :; do
+            IFS= read -rsn1 k || k=q
+            case "$k" in
+            '') page=() when=(); break ;;
+            +|' ') [ -n "$next" ] || continue; page=("pageCursor=$next"); break ;;
+            r) echo; read -rp " To: " k; [ -n "$k" ] || { echo; return; }
+                when=(); from=$1; find_place "$k" && trips "$from" "$place"; return ;;
+            q) echo; return ;;
+            esac
+        done
+    done
+}
+
+trips() { # FROM TO, each NAME ID PLACE
+    local a aid aat z zid zat page=() k count
+    IFS= read -r a <<<"${1%%$tab*}"; aid=$(cut -f2 <<<"$1"); aat=$(cut -f3 <<<"$1")
+    IFS= read -r z <<<"${2%%$tab*}"; zid=$(cut -f2 <<<"$2"); zat=$(cut -f3 <<<"$2")
+    # Where you are isn't kept.
+    [ "$a" = Here ] || [ "$z" = Here ] || remember "R$tab$1$tab$2"
+    while :; do
+        size
+        local q=(numItineraries=5 maxItineraries=8 detailedLegs=false detailedTransfers=false language=de "${page[@]}" "${when[@]}")
+        ask v5/plan fromPlace="${aid:-$aat}" toPlace="${zid:-$zat}" "${q[@]}" ||
+            { [[ $code = 4?? && $code != 429 ]] && ask v5/plan fromPlace="$aat" toPlace="$zat" "${q[@]}"; } || { problem; return 1; }
+        count=$(jq '.itineraries | length' "$tmp/answer" 2>/dev/null) || { echo " The answer makes no sense."; return 1; }
+        [ "$count" -le 9 ] || count=9
+        show '
+            def dur: (. / 60 | round) as $m | if $m >= 60 then "\($m / 60 | floor):\($m % 60 | tostring | if length < 2 then "0" + . else . end) h" else "\($m) min" end;
+            ([$cols - 1, 90] | min) as $w |
+            " " + ($a + " → " + $z | clean | fit($w - 2) | paint("1")), "",
+            if .itineraries == [] then
+                if (.direct // []) != [] then " Just walk: \(.direct[0].duration | dur)." else " No connection found." end
+            else .itineraries[:9] | to_entries[] | .key as $i | .value |
+                .legs[0].realTime as $rs | .legs[-1].realTime as $re |
+                [.legs[] | select(.displayName or .routeShortName)] as $rides |
+                (.startTime | when) as $s | (.endTime | when) as $e |
+                (if .legs[0].mode == "WALK" then 0 else late($rides[0].scheduledStartTime | when; $rides[0].startTime | when) end) as $ls |
+                (if .legs[-1].mode == "WALK" then 0 else late($rides[-1].scheduledEndTime | when; $rides[-1].endTime | when) end) as $le |
+                " " + ("\($i + 1)" | paint("1")) + "  " +
+                ($s - $ls * 60 | clock) + " " + ($ls | sign | fit(4) | delay($rs; $ls)) + "→ " +
+                ($e - $le * 60 | clock) + " " + ($le | sign | fit(4) | delay($re; $le)) + " " +
+                (.duration | dur | right(7)) + "  " +
+                (reduce $rides[] as $r ({t: "", n: 0};
+                    ($r | line) as $x | (.n + ($x | length) + 3) as $m |
+                    if .n < 0 then . elif $m > $w - 38 then {t: (.t + ".."), n: -1}
+                    else {t: (.t + ($r | color as $c | " " + $x + " " | paint($c)) + " "), n: $m} end) | .t) +
+                (if any($rides[]; .cancelled) then "cancelled" | paint("1;31") else "" end)
+            end' --arg a "$(short_name "$a")" --arg z "$(short_name "$z")" > "$tmp/view" || { echo " The answer makes no sense."; return 1; }
+        cp "$tmp/answer" "$tmp/trips"
+        [ -z "$keys" ] || clear
+        cat "$tmp/view"
+        [ -n "$keys" ] || return 0
+        [ "$count" -gt 0 ] || return 1
+        printf '\n%s' " ${d}1-$count: details   +: later   -: earlier   q: quit$n "
+        while :; do
+            IFS= read -rsn1 k || k=q
+            case "$k" in
+            [1-9]) [ "$k" -le "$count" ] || continue
+                clear; one_trip $((k - 1)) "$a" "$z" > "$tmp/one"
+                less -FXR "$tmp/one"
+                printf '\n%s' " ${d}Any key: back   q: quit$n "
+                IFS= read -rsn1 k || k=q; [ "$k" != q ] || { echo; return; }
+                clear; cat "$tmp/view"; printf '\n%s' " ${d}1-$count: details   +: later   -: earlier   q: quit$n " ;;
+            +|-) next=$(jq -r "if \"$k\" == \"+\" then .nextPageCursor else .previousPageCursor end // \"\"" "$tmp/trips")
+                [ -n "$next" ] || continue; page=("pageCursor=$next"); break ;;
+            q) echo; return ;;
+            esac
+        done
+    done
+}
+short_name() { printf %s "${1% (Berlin)}"; }
+
+one_trip() { # INDEX FROM TO
+    cp "$tmp/trips" "$tmp/answer"
+    show '
+        ([$cols - 1, 90] | min) as $w |
+        def at($plan; $real; $live): ($plan // $real | when) as $p | ($real | when) as $r | late($p; $r) as $l |
+            " " + ($p | clock) + " " + ($l | sign | fit(4) | delay($live; $l));
+        def stop: .track as $x | (track) as $t | (.name | if . == "START" then $a elif . == "END" then $z else . end | short) |
+            if $t == "" then fit($w - 14) | sub(" +$"; "") else fit($w - 24) + ("Pl. " + $t | right(9)) end;
+        .itineraries[$i] | .legs as $legs | ($legs | to_entries[]) |
+        .key as $k | .value |
+        if .displayName or .routeShortName then
+            (line | length) as $ll |
+            at(.scheduledStartTime; .startTime; .realTime) + " ● " + (.from | stop | paint("1")),
+            "            │ " + (color as $c | " " + line + " " | paint($c)) + " " +
+                (((.headsign // .tripTo.name) | short) as $h | "→ " + $h | fit([$w - 37 - $ll, 12] | max) | sub(" +$"; "")) +
+                (if .cancelled then "  cancelled" | paint("1;31") else
+                 "  \(.duration / 60 | round) min, \((.intermediateStops // [] | length) + 1 | if . == 1 then "1 stop" else "\(.) stops" end)" end),
+            at(.scheduledEndTime; .endTime; .realTime) + " ● " + (.to | stop | paint("1"))
+        else
+            (if $k == 0 then at(.startTime; .startTime; false) + " ● " + (.from | stop | paint("1")) else empty end),
+            (if .duration >= 60 or $k == 0 or $k == ($legs | length - 1) then "            : walk \(.duration / 60 | ceil) min" else empty end),
+            (if $k == ($legs | length - 1) then at(.endTime; .endTime; false) + " ● " + (.to | stop | paint("1")) else empty end)
+        end,
+        (if $k == ($legs | length - 1) then
+            ([$legs[] | (.alerts // [])[] | .headerText | clean | select(. != "")] | unique | .[:4]) |
+            if . == [] then empty else "", (.[] | " ! " + fit($w - 4) | sub(" +$"; "") | paint("33")) end
+         else empty end)' --argjson i "$1" --arg a "$(short_name "$2")" --arg z "$(short_name "$3")"
+}
+
+menu() {
+    local i=0 kind a aid aat z k l
+    if [ -s $recent ]; then
+        echo
+        while IFS= read -r l; do
+            i=$((i + 1)); kind=${l%%$tab*}; a=$(cut -f2 <<<"$l"); z=$(cut -f5 <<<"$l")
+            [ "$kind" = S ] || a="$(short_name "$a") → $(short_name "$z")"
+            printf ' %s%d%s  %s\n' "$b" $i "$n" "$(short_name "$a")"
+        done < $recent
+        echo
+    else
+        echo " A stop:  alexanderplatz      A trip:  alexanderplatz to potsdam hbf"
+    fi
+    [ -n "$keys" ] || return 0
+    read -rep " ${i:+Number, }stop, or A to B: " k; [ -n "$k" ] || return
+    if [[ $k =~ ^[1-9]$ ]] && [ "$k" -le $i ]; then
+        l=$(sed -n "${k}p" $recent)
+        case "$l" in
+        S*) departures "$(cut -f2-4 <<<"$l")" ;;
+        R*) trips "$(cut -f2-4 <<<"$l")" "$(cut -f5-7 <<<"$l")" ;;
+        esac
+    else
+        words "$k"
+    fi
+}
+
+words() { # what was typed, as one line
+    local t=" $1 " s from low
+    when=()
+    if [[ $t =~ ^(.*)\ (at|um|by|bis)\ ([0-9]{1,2}:[0-9]{2})\ +$ ]]; then
+        t="${BASH_REMATCH[1]} "
+        s=$(date -d "${BASH_REMATCH[3]}" +%s 2>/dev/null) || { echo " There is no such time."; return 1; }
+        case "${BASH_REMATCH[2]}" in by|bis) when=(arriveBy=true) ;; esac
+        # Over an hour ago means tomorrow.
+        [ $((s + 3600)) -gt "$(date +%s)" ] || s=$(date -d "tomorrow ${BASH_REMATCH[3]}" +%s)
+        when+=("time=$(date -u -d "@$s" +%FT%TZ)")
+    fi
+    case "$(tr -d ' ' <<<"${t,,}")" in near|nearest|here) nearest; return ;; esac
+    low=${t,,}; low=${low// nach / to }
+    if [[ $low == *" to "* ]]; then
+        find_place "${low%% to *}" || return 1; from=$place
+        find_place "${low#* to }" || return 1
+        trips "$from" "$place"
+    else
+        [ "${when[0]}" != arriveBy=true ] || unset 'when[0]' && when=("${when[@]}")
+        find_place "$low" stop && departures "$place"
+    fi
+}
+
+when=()
+case "$1" in
+-*|help) sed -n '2,/^umask/s/^# / /p' "$0"; exit 1 ;;
+'') menu ;;
+*) words "$*" ;;
+esac
